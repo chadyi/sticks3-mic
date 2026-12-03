@@ -1,0 +1,18 @@
+menu "StickS3-Mic"
+
+    config STICK_MIC_DEEP_SLEEP_TIMEOUT_S
+        int "Connected idle timeout before deep sleep when screen is on (seconds)"
+        range 30 86400
+        default 300
+
+    config STICK_MIC_SCREEN_OFF_DEEP_SLEEP_TIMEOUT_S
+        int "Connected idle timeout before deep sleep when screen is off (seconds)"
+        range 30 86400
+        default 3600
+
+    config STICK_MIC_DISCONNECTED_SLEEP_TIMEOUT_S
+        int "Disconnected idle timeout before deep sleep (seconds)"
+        range 30 86400
+        default 60
+
+endmenu

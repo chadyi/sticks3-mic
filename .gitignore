@@ -1,0 +1,14 @@
+# macOS / Swift
+.DS_Store
+macos/.build/
+macos/.swiftpm/
+dist/
+
+# ESP-IDF
+firmware/build/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/managed_components/
+
+# Local secrets / user config
+config.local.toml

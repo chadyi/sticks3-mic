@@ -1,0 +1,38 @@
+# StickS3 Mic configuration
+# Copy to: ~/Library/Application Support/StickS3Mic/config.toml
+# Changes are pushed to StickS3 over BLE on connect or via "Reload Config".
+
+[device]
+name_prefix = "StickS3-Mic"
+# Optional 4-hex suffix (e.g. "9298") to bind to a specific StickS3; leave empty for any.
+id = ""
+
+[audio]
+# Target virtual audio output device (e.g. "BlackHole 2ch"). System speaker is untouched.
+virtual_device = "BlackHole 2ch"
+# Software gain multiplier (0.0 .. 8.0)
+gain = 1.00
+
+[hid]
+# "click_to_talk" or "hold_to_talk"
+interaction_mode = "click_to_talk"
+# "tap" (WeType / macOS Dictation), "hold", or "double_tap"
+trigger_mode = "tap"
+# Key sent directly by StickS3 BLE HID keyboard (no macOS Accessibility needed!)
+primary_shortcut = "right_option"
+secondary_single_click_shortcut = "return"
+secondary_double_click_shortcut = "escape"
+secondary_double_click_ms = 280
+# Keep mic streaming briefly after stop click to avoid clipping final syllables
+stop_delay_ms = 180
+# Automatically press secondary_single_click_shortcut after dictation finishes
+auto_enter = true
+auto_enter_delay_ms = 1500
+# Duration-tiered auto-enter delays: "<seconds>:<delay_ms>,...,*:<fallback_ms>"
+auto_enter_delay_tiers = "5:1000,15:1800,*:3000"
+
+[power]
+# Power off the StickS3 ST7789 LCD panel and backlight while connected
+screen_off = false
+# 0 = firmware default (3600s when screen_off=true, 300s when screen_off=false)
+idle_sleep_seconds = 0
