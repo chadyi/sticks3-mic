@@ -13,9 +13,11 @@ Turn an **M5Stack StickS3** into a **native Bluetooth HID Keyboard + wireless Op
 - **原生虚拟麦克风链路（Opus → CoreAudio → BlackHole 2ch）**
   固件采集 ES8311 麦克风（16 kHz / 60 ms 单声道 Opus）经 BLE 传至 macOS，伴侣 App 实时解码为 48 kHz Float32 PCM 并直接注入 `BlackHole 2ch`，**不改变系统默认扬声器**，录音结束后自动停止音频引擎，不阻止 Mac 休眠。
 - **固件原生听写状态机（On-Device Dictation Controls）**
-  - 正面大键：单击开始/停止录音（支持 `click_to_talk` / `hold_to_talk` × `tap` / `hold` / `double_tap`），内置尾部缓冲 `stop_delay_ms` 防止切掉尾音。
-  - **阶梯自动回车（Duration-Tiered Auto-Enter）**：说完自动根据说话时长等待不同时间再发回车（默认 `5:1000,15:1800,*:3000`）。
-  - 侧面键：单击发送 `Return`（手动回车并取消待发自动回车）；双击中断并发送 `Escape`；长按 3 秒清除配对并重新进入配对模式。
+  - **正面大键单键全包（默认开启，无需按难按的侧边键）**：
+    - `click_to_talk`：待机单击开始录音、双击发 `Return`、长按（≥ 550 ms）发 `Escape`；录音中短按立即停录（0 额外延迟）+ 阶梯自动回车、长按（≥ 550 ms）立即中止录音并发送 `Escape`。
+    - `hold_to_talk`：按住（≥ 220 ms）说话、松手停录 + 自动回车；短按一下发 `Return`、短按两下发 `Escape`。
+  - **阶梯自动回车（Duration-Tiered Auto-Enter）**：说完自动根据说话时长等待不同时间再发回车（默认 `5:1000,15:1800,*:3000`），内置 `stop_delay_ms` 尾部缓冲防止切掉尾音。
+  - **侧面键（备用）**：保留单击 `Return` / 双击 `Escape` / 长按 3 秒清除配对并重新进入配对模式。
 - **真息屏省电 + 延长待机（True LCD Screen-Off & Extended Idle Sleep）**
   开启 **Keep Screen Off** 后，真正关闭 ST7789 背光 PWM、关闭面板显示、进入 LCD Sleep 并挂起 LVGL 刷新任务；同时已连接待机深睡自动延长至 **1 小时**（亮屏默认 5 分钟），并可通过配置自定义。
 - **极简架构（Minimal Footprint）**
@@ -73,15 +75,34 @@ open /Applications/StickS3Mic.app
 
 ---
 
-## 按键说明（默认适配微信输入法 WeType） / Default Controls
+## 按键说明（默认开启单键全包，适配微信输入法 WeType） / Default Controls
+
+### Click-to-Talk（默认）
+
+| 状态 / State | 操作 / Action | 行为 / Behavior |
+|---|---|---|
+| 待机 / Idle | 正面大键单击 / Front single-click | 开始无线录音并发送 `Right Option`（HID） |
+| 待机 / Idle | 正面大键双击 / Front double-click | 发送 `Return`（HID），同时取消待发自动回车 |
+| 待机 / Idle | 正面大键长按（≥ 550 ms）/ Front long-press | 发送 `Escape`（HID） |
+| 录音中 / Recording | 正面大键短按 / Front short-click | 立即停录（0 额外延迟）+ 阶梯自动回车 |
+| 录音中 / Recording | 正面大键长按（≥ 550 ms）/ Front long-press | 立即中止录音并发送 `Escape`（HID） |
+
+### Hold-to-Talk（菜单栏切换）
 
 | 操作 / Action | 行为 / Behavior |
 |---|---|
-| 正面大键单击 / Front button click | 开始 / 停止无线录音，并由 StickS3 直接发送 `Right Option`（HID） |
-| 侧面键单击 / Side button click | 发送 `Return`（HID），同时取消待执行的自动回车 |
-| 侧面键双击 / Side button double-click | 中止录音并发送 `Escape`（HID） |
-| 侧面键长按 3 秒 / Side button hold 3s | 清除已保存的 BLE 绑定并重新开启 90 秒配对模式 |
+| 正面大键按住（≥ 220 ms）→ 松手 | 按住说话，松手停录 + 阶梯自动回车 |
+| 正面大键短按一下 / 短按两下 | 发送 `Return` / 发送 `Escape` |
+
+### 侧面键（备用）与休眠唤醒
+
+| 操作 / Action | 行为 / Behavior |
+|---|---|
+| 侧面键单击 / 双击 | 备用 `Return` / `Escape`（取消录音） |
+| 侧面键长按 3 秒 / Side hold 3s | 清除已保存的 BLE 绑定并重新开启 90 秒配对模式 |
 | 休眠唤醒 / Wake from deep sleep | 按正面大键唤醒，自动回连 macOS |
+
+> 提示：若希望待机单击**0 ms 瞬时启录**（不等待 240 ms 双击窗口），可在配置中设 `primary_double_click_ms = 0`（仍保留录音中长按取消），或通过菜单栏关闭 **Front-Button Full Control**。
 
 ---
 

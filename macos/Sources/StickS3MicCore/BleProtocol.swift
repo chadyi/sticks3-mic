@@ -62,6 +62,7 @@ public struct DeviceStatus: Equatable, Sendable {
     public let idleSleepSeconds: Int
     public let mode: InteractionMode
     public let autoEnter: Bool
+    public let singleButtonMode: Bool
 
     public static func parse(jsonData: Data) -> DeviceStatus? {
         guard let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
@@ -78,6 +79,7 @@ public struct DeviceStatus: Equatable, Sendable {
         let modeStr = (obj["mode"] as? String) ?? InteractionMode.clickToTalk.rawValue
         let mode = InteractionMode(rawValue: modeStr) ?? .clickToTalk
         let autoEnter = (obj["auto"] as? Bool) ?? (obj["auto_enter"] as? Bool) ?? true
+        let singleButtonMode = (obj["sbtn"] as? Bool) ?? (obj["single_btn"] as? Bool) ?? true
 
         return DeviceStatus(
             firmware: firmware,
@@ -89,7 +91,8 @@ public struct DeviceStatus: Equatable, Sendable {
             screenOff: screenOff,
             idleSleepSeconds: idleSleepSeconds,
             mode: mode,
-            autoEnter: autoEnter
+            autoEnter: autoEnter,
+            singleButtonMode: singleButtonMode
         )
     }
 }
@@ -124,6 +127,9 @@ public enum ControlCommand {
             "auto_enter": c.autoEnter,
             "auto_enter_delay_ms": c.autoEnterDelayMs,
             "auto_enter_tiers": c.autoEnterDelayTiers,
+            "single_btn": c.singleButtonMode,
+            "primary_double_ms": c.primaryDoubleClickMs,
+            "primary_long_ms": c.primaryLongPressMs,
             "screen_off": c.screenOff,
             "idle_sleep_s": c.idleSleepSeconds,
         ]

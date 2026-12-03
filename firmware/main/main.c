@@ -36,11 +36,12 @@ static const char *TAG = "sticks3_mic";
 #define DISPLAY_DIM_BRIGHTNESS 32
 #define DISPLAY_WAKE_FLUSH_MS 25
 #define PAIR_HOLD_MS 3000
+#define HOLD_TALK_START_MS 220
 #define HID_TAP_HOLD_MS 25
 #define HID_DOUBLE_TAP_GAP_MS 70
 #define MAX_AUTO_ENTER_TIERS 8
 #define NVS_CFG_NAMESPACE "stick_cfg"
-#define NVS_CFG_KEY "v1"
+#define NVS_CFG_KEY "v2"
 
 typedef enum {
     MODE_CLICK_TO_TALK = 0,
@@ -72,6 +73,9 @@ typedef struct {
     bool auto_enter;
     uint16_t auto_enter_delay_ms;
     char auto_enter_tiers[96];
+    bool single_button_mode;
+    uint16_t primary_double_ms;
+    uint16_t primary_long_ms;
     bool screen_off;
     uint32_t idle_sleep_s; /* 0 = firmware default (3600 off / 300 on) */
 } stick_cfg_t;
@@ -81,6 +85,8 @@ typedef enum {
     EVT_BTN_PRIMARY_UP,
     EVT_BTN_SECONDARY_DOWN,
     EVT_BTN_SECONDARY_UP,
+    EVT_PRIMARY_SINGLE_FIRED,
+    EVT_PRIMARY_HOLD_FIRED,
     EVT_STOP_DELAY_FIRED,
     EVT_AUTO_ENTER_FIRED,
     EVT_SEC_SINGLE_FIRED,
@@ -109,6 +115,8 @@ static QueueHandle_t s_event_queue;
 static esp_pm_lock_handle_t s_cpu_freq_lock;
 static bool s_cpu_locked;
 
+static esp_timer_handle_t s_primary_click_timer;
+static esp_timer_handle_t s_primary_hold_timer;
 static esp_timer_handle_t s_stop_delay_timer;
 static esp_timer_handle_t s_auto_enter_timer;
 static esp_timer_handle_t s_sec_click_timer;
@@ -124,6 +132,9 @@ static bool s_stop_allow_auto_enter;
 static int64_t s_record_start_us;
 static uint32_t s_last_utterance_ms;
 
+static bool s_primary_down;
+static bool s_primary_click_pending;
+static bool s_primary_ignore_up;
 static bool s_sec_click_pending;
 static bool s_pair_hold_fired;
 static bool s_display_screen_off;
@@ -168,6 +179,9 @@ static void set_default_config(stick_cfg_t *cfg)
     cfg->auto_enter = true;
     cfg->auto_enter_delay_ms = 1500;
     strlcpy(cfg->auto_enter_tiers, "5:1000,15:1800,*:3000", sizeof(cfg->auto_enter_tiers));
+    cfg->single_button_mode = true;
+    cfg->primary_double_ms = 240;
+    cfg->primary_long_ms = 550;
     cfg->screen_off = false;
     cfg->idle_sleep_s = 0;
 }
@@ -319,15 +333,22 @@ static void render_ui_state(void)
         return;
     }
     if (s_recording) {
-        ui_status_set_state(UI_STATE_RECORDING, "Listening", "Speak now");
+        const char *rec_hint = (s_cfg.single_button_mode && s_cfg.mode == MODE_CLICK_TO_TALK)
+            ? "1x Stop / Hold Esc"
+            : "Speak now";
+        ui_status_set_state(UI_STATE_RECORDING, "Listening", rec_hint);
         return;
     }
     if (s_display_dimmed) {
         ui_status_set_state(UI_STATE_RESTING, "Resting", "");
         return;
     }
-    ui_status_set_state(UI_STATE_READY, "Ready",
-                        s_cfg.mode == MODE_HOLD_TO_TALK ? "Hold front to talk" : "Click front to talk");
+    const char *ready_hint = s_cfg.mode == MODE_HOLD_TO_TALK
+        ? (s_cfg.single_button_mode ? "Hold Talk / 1x Enter" : "Hold front to talk")
+        : ((s_cfg.single_button_mode && s_cfg.primary_double_ms > 0)
+               ? "1x Talk / 2x Enter"
+               : "Click front to talk");
+    ui_status_set_state(UI_STATE_READY, "Ready", ready_hint);
 }
 
 static void publish_status(void)
@@ -344,6 +365,7 @@ static void publish_status(void)
     cJSON_AddNumberToObject(root, "slp", (double)(connected_deep_sleep_timeout_us() / 1000000ULL));
     cJSON_AddStringToObject(root, "mode", s_cfg.mode == MODE_HOLD_TO_TALK ? "hold_to_talk" : "click_to_talk");
     cJSON_AddBoolToObject(root, "auto", s_cfg.auto_enter);
+    cJSON_AddBoolToObject(root, "sbtn", s_cfg.single_button_mode);
     char *printed = cJSON_PrintUnformatted(root);
     if (printed) {
         ble_hid_mic_set_status_json(printed);
@@ -636,6 +658,22 @@ static void handle_control_json(const char *json)
             strlcpy(s_cfg.auto_enter_tiers, item->valuestring, sizeof(s_cfg.auto_enter_tiers));
             parse_auto_enter_tiers(s_cfg.auto_enter_tiers);
         }
+        if ((item = cJSON_GetObjectItemCaseSensitive(root, "single_btn")) && cJSON_IsBool(item)) {
+            s_cfg.single_button_mode = cJSON_IsTrue(item);
+        }
+        if ((item = cJSON_GetObjectItemCaseSensitive(root, "primary_double_ms")) && cJSON_IsNumber(item)) {
+            int v = item->valueint;
+            if (v <= 0) s_cfg.primary_double_ms = 0;
+            else if (v < 100) s_cfg.primary_double_ms = 100;
+            else if (v > 1000) s_cfg.primary_double_ms = 1000;
+            else s_cfg.primary_double_ms = (uint16_t)v;
+        }
+        if ((item = cJSON_GetObjectItemCaseSensitive(root, "primary_long_ms")) && cJSON_IsNumber(item)) {
+            int v = item->valueint;
+            if (v < 300) v = 300;
+            if (v > 1500) v = 1500;
+            s_cfg.primary_long_ms = (uint16_t)v;
+        }
         if ((item = cJSON_GetObjectItemCaseSensitive(root, "screen_off")) && cJSON_IsBool(item)) {
             s_cfg.screen_off = cJSON_IsTrue(item);
         }
@@ -646,13 +684,18 @@ static void handle_control_json(const char *json)
             else if (v > 86400) s_cfg.idle_sleep_s = 86400;
             else s_cfg.idle_sleep_s = (uint32_t)v;
         }
+        (void)esp_timer_stop(s_primary_click_timer);
+        (void)esp_timer_stop(s_primary_hold_timer);
+        s_primary_click_pending = false;
+        s_primary_ignore_up = false;
+        s_primary_down = false;
         save_config_to_nvs();
         sync_display_power();
         render_ui_state();
         restart_deep_sleep_timer();
         publish_status();
-        ESP_LOGI(TAG, "config updated: mode=%u trig=%u p=(0x%02x,0x%02x) auto=%d off=%d sleep=%" PRIu32,
-                 s_cfg.mode, s_cfg.trigger, s_cfg.primary_mod, s_cfg.primary_key,
+        ESP_LOGI(TAG, "config updated: mode=%u sbtn=%d dbl=%u lng=%u auto=%d off=%d sleep=%" PRIu32,
+                 s_cfg.mode, s_cfg.single_button_mode, s_cfg.primary_double_ms, s_cfg.primary_long_ms,
                  s_cfg.auto_enter, s_cfg.screen_off, s_cfg.idle_sleep_s);
     }
 
@@ -722,6 +765,29 @@ static void enter_deep_sleep(void)
     esp_deep_sleep_start();
 }
 
+static void reset_primary_gesture_state(void)
+{
+    if (s_primary_click_timer) (void)esp_timer_stop(s_primary_click_timer);
+    if (s_primary_hold_timer) (void)esp_timer_stop(s_primary_hold_timer);
+    s_primary_down = false;
+    s_primary_click_pending = false;
+    s_primary_ignore_up = false;
+}
+
+static void send_secondary_single_action(const char *source)
+{
+    cancel_auto_enter();
+    ESP_LOGI(TAG, "%s -> send (0x%02x, 0x%02x)", source, s_cfg.sec_single_mod, s_cfg.sec_single_key);
+    (void)ble_hid_mic_send_key_tap(s_cfg.sec_single_mod, s_cfg.sec_single_key, HID_TAP_HOLD_MS);
+}
+
+static void send_secondary_double_action(const char *source)
+{
+    ESP_LOGI(TAG, "%s -> cancel (0x%02x, 0x%02x)", source, s_cfg.sec_double_mod, s_cfg.sec_double_key);
+    abort_recording();
+    (void)ble_hid_mic_send_key_tap(s_cfg.sec_double_mod, s_cfg.sec_double_key, HID_TAP_HOLD_MS);
+}
+
 static void app_event_task(void *arg)
 {
     (void)arg;
@@ -730,6 +796,7 @@ static void app_event_task(void *arg)
         switch (ev.type) {
         case EVT_BTN_PRIMARY_DOWN:
             if (!ble_hid_mic_is_connected()) {
+                s_primary_ignore_up = true;
                 s_preserve_off_on_disconnect = false;
                 sync_display_power();
                 note_activity();
@@ -739,21 +806,102 @@ static void app_event_task(void *arg)
                 break;
             }
             note_activity();
-            if (s_cfg.mode == MODE_HOLD_TO_TALK) {
-                start_recording();
-            } else {
-                if (s_recording && !s_stopping) {
+            s_primary_down = true;
+            s_primary_ignore_up = false;
+
+            if (!s_cfg.single_button_mode) {
+                if (s_cfg.mode == MODE_HOLD_TO_TALK) {
+                    start_recording();
+                } else if (s_recording && !s_stopping) {
                     request_stop_recording(true);
                 } else if (!s_recording) {
+                    start_recording();
+                }
+                break;
+            }
+
+            if (s_stopping) {
+                s_primary_ignore_up = true;
+                break;
+            }
+
+            if (!s_recording && s_primary_click_pending) {
+                (void)esp_timer_stop(s_primary_click_timer);
+                s_primary_click_pending = false;
+                s_primary_ignore_up = true;
+                if (s_cfg.mode == MODE_HOLD_TO_TALK) {
+                    send_secondary_double_action("primary double-click (hold mode)");
+                } else {
+                    send_secondary_single_action("primary double-click (click mode)");
+                }
+                break;
+            }
+
+            (void)esp_timer_stop(s_primary_hold_timer);
+            {
+                const uint32_t hold_ms = (s_cfg.mode == MODE_HOLD_TO_TALK && !s_recording)
+                    ? HOLD_TALK_START_MS
+                    : s_cfg.primary_long_ms;
+                (void)esp_timer_start_once(s_primary_hold_timer, (uint64_t)hold_ms * 1000ULL);
+            }
+            break;
+
+        case EVT_BTN_PRIMARY_UP:
+            s_primary_down = false;
+            (void)esp_timer_stop(s_primary_hold_timer);
+
+            if (!ble_hid_mic_is_connected()) {
+                s_primary_ignore_up = false;
+                break;
+            }
+            if (!s_cfg.single_button_mode) {
+                if (s_cfg.mode == MODE_HOLD_TO_TALK && s_recording && !s_stopping) {
+                    request_stop_recording(true);
+                }
+                break;
+            }
+            if (s_primary_ignore_up) {
+                s_primary_ignore_up = false;
+                break;
+            }
+
+            if (s_recording) {
+                if (!s_stopping) {
+                    request_stop_recording(true);
+                }
+                break;
+            }
+
+            if (s_cfg.primary_double_ms > 0) {
+                s_primary_click_pending = true;
+                (void)esp_timer_start_once(s_primary_click_timer, (uint64_t)s_cfg.primary_double_ms * 1000ULL);
+            } else if (s_cfg.mode == MODE_HOLD_TO_TALK) {
+                send_secondary_single_action("primary short-click (hold mode)");
+            } else {
+                start_recording();
+            }
+            break;
+
+        case EVT_PRIMARY_SINGLE_FIRED:
+            if (s_primary_click_pending && ble_hid_mic_is_connected() && !s_recording) {
+                s_primary_click_pending = false;
+                if (s_cfg.mode == MODE_HOLD_TO_TALK) {
+                    send_secondary_single_action("primary single-click (hold mode)");
+                } else {
                     start_recording();
                 }
             }
             break;
 
-        case EVT_BTN_PRIMARY_UP:
-            if (ble_hid_mic_is_connected() && s_cfg.mode == MODE_HOLD_TO_TALK &&
-                s_recording && !s_stopping) {
-                request_stop_recording(true);
+        case EVT_PRIMARY_HOLD_FIRED:
+            if (!s_primary_down || !ble_hid_mic_is_connected() || !s_cfg.single_button_mode) {
+                break;
+            }
+            if (s_cfg.mode == MODE_HOLD_TO_TALK && !s_recording) {
+                start_recording();
+            } else {
+                s_primary_ignore_up = true;
+                send_secondary_double_action(s_recording ? "primary long-press (recording)" : "primary long-press (idle)");
             }
             break;
 
@@ -778,9 +926,7 @@ static void app_event_task(void *arg)
             if (s_sec_click_pending) {
                 (void)esp_timer_stop(s_sec_click_timer);
                 s_sec_click_pending = false;
-                ESP_LOGI(TAG, "secondary double-click -> cancel");
-                abort_recording();
-                (void)ble_hid_mic_send_key_tap(s_cfg.sec_double_mod, s_cfg.sec_double_key, HID_TAP_HOLD_MS);
+                send_secondary_double_action("secondary double-click");
             } else {
                 s_sec_click_pending = true;
                 (void)esp_timer_start_once(s_sec_click_timer, (uint64_t)s_cfg.sec_double_ms * 1000ULL);
@@ -790,9 +936,7 @@ static void app_event_task(void *arg)
         case EVT_SEC_SINGLE_FIRED:
             if (s_sec_click_pending) {
                 s_sec_click_pending = false;
-                cancel_auto_enter();
-                ESP_LOGI(TAG, "secondary single-click -> send");
-                (void)ble_hid_mic_send_key_tap(s_cfg.sec_single_mod, s_cfg.sec_single_key, HID_TAP_HOLD_MS);
+                send_secondary_single_action("secondary single-click");
             }
             break;
 
@@ -800,6 +944,7 @@ static void app_event_task(void *arg)
             s_pair_hold_fired = true;
             s_sec_click_pending = false;
             (void)esp_timer_stop(s_sec_click_timer);
+            reset_primary_gesture_state();
             abort_recording();
             ESP_LOGI(TAG, "side button held 3s -> clearing bonds & opening pairing");
             ble_hid_mic_open_pairing(true);
@@ -828,6 +973,7 @@ static void app_event_task(void *arg)
             break;
 
         case EVT_BLE_DISCONNECTED:
+            reset_primary_gesture_state();
             abort_recording();
             s_sec_click_pending = false;
             (void)esp_timer_stop(s_sec_click_timer);
@@ -945,6 +1091,8 @@ void app_main(void)
     s_event_queue = xQueueCreate(24, sizeof(app_event_t));
     ESP_ERROR_CHECK(s_event_queue ? ESP_OK : ESP_ERR_NO_MEM);
 
+    ESP_ERROR_CHECK(make_timer("pri_single", EVT_PRIMARY_SINGLE_FIRED, &s_primary_click_timer));
+    ESP_ERROR_CHECK(make_timer("pri_hold", EVT_PRIMARY_HOLD_FIRED, &s_primary_hold_timer));
     ESP_ERROR_CHECK(make_timer("stop_delay", EVT_STOP_DELAY_FIRED, &s_stop_delay_timer));
     ESP_ERROR_CHECK(make_timer("auto_enter", EVT_AUTO_ENTER_FIRED, &s_auto_enter_timer));
     ESP_ERROR_CHECK(make_timer("sec_single", EVT_SEC_SINGLE_FIRED, &s_sec_click_timer));

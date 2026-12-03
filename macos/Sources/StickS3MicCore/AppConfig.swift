@@ -38,6 +38,10 @@ public struct AppConfig: Equatable, Sendable {
     public var autoEnterDelayMs: Int = 1500
     public var autoEnterDelayTiers: String = "5:1000,15:1800,*:3000"
 
+    public var singleButtonMode: Bool = true
+    public var primaryDoubleClickMs: Int = 240
+    public var primaryLongPressMs: Int = 550
+
     public var screenOff: Bool = false
     public var idleSleepSeconds: Int = 0
 
@@ -59,6 +63,12 @@ public struct AppConfig: Equatable, Sendable {
         copy.stopDelayMs = min(2000, max(0, stopDelayMs))
         copy.autoEnterDelayMs = min(30_000, max(0, autoEnterDelayMs))
         copy.autoEnterDelayTiers = String(autoEnterDelayTiers.trimmingCharacters(in: .whitespacesAndNewlines).prefix(95))
+        if copy.primaryDoubleClickMs <= 0 {
+            copy.primaryDoubleClickMs = 0
+        } else {
+            copy.primaryDoubleClickMs = min(1000, max(100, copy.primaryDoubleClickMs))
+        }
+        copy.primaryLongPressMs = min(1500, max(300, primaryLongPressMs))
         if copy.idleSleepSeconds <= 0 {
             copy.idleSleepSeconds = 0
         } else {
@@ -165,6 +175,9 @@ public final class ConfigStore {
             if let v = hid["auto_enter"]?.bool { cfg.autoEnter = v }
             if let v = hid["auto_enter_delay_ms"]?.int { cfg.autoEnterDelayMs = v }
             if let v = hid["auto_enter_delay_tiers"]?.string { cfg.autoEnterDelayTiers = v }
+            if let v = hid["single_button_mode"]?.bool { cfg.singleButtonMode = v }
+            if let v = hid["primary_double_click_ms"]?.int { cfg.primaryDoubleClickMs = v }
+            if let v = hid["primary_long_press_ms"]?.int { cfg.primaryLongPressMs = v }
         }
 
         if let power = table["power"]?.table {
@@ -209,6 +222,12 @@ public final class ConfigStore {
         auto_enter_delay_ms = \(c.autoEnterDelayMs)
         # Duration-tiered auto-enter delays: "<seconds>:<delay_ms>,...,*:<fallback_ms>"
         auto_enter_delay_tiers = \(escape(c.autoEnterDelayTiers))
+        # Map all daily actions (talk/stop/enter/cancel) to the front button so you don't need the side button
+        single_button_mode = \(c.singleButtonMode ? "true" : "false")
+        # Front button idle double-click window (ms); set 0 for instant 0ms start (disables double-click)
+        primary_double_click_ms = \(c.primaryDoubleClickMs)
+        # Front button long-press threshold (ms) for cancel/Escape
+        primary_long_press_ms = \(c.primaryLongPressMs)
 
         [power]
         # Power off the StickS3 ST7789 LCD panel and backlight while connected

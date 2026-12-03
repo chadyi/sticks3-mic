@@ -51,7 +51,7 @@ final class StickS3MicTests: XCTestCase {
     }
 
     func testDeviceStatusParsingCompactAndVerbose() {
-        let compact = Data(#"{"fw":"0.1.0","bat":86,"chg":false,"usb":true,"rec":true,"hid":true,"off":true,"slp":3600,"mode":"hold_to_talk","auto":false}"#.utf8)
+        let compact = Data(#"{"fw":"0.1.0","bat":86,"chg":false,"usb":true,"rec":true,"hid":true,"off":true,"slp":3600,"mode":"hold_to_talk","auto":false,"sbtn":false}"#.utf8)
         let parsed = DeviceStatus.parse(jsonData: compact)
         XCTAssertEqual(parsed?.firmware, "0.1.0")
         XCTAssertEqual(parsed?.battery, 86)
@@ -63,6 +63,7 @@ final class StickS3MicTests: XCTestCase {
         XCTAssertEqual(parsed?.idleSleepSeconds, 3600)
         XCTAssertEqual(parsed?.mode, .holdToTalk)
         XCTAssertEqual(parsed?.autoEnter, false)
+        XCTAssertEqual(parsed?.singleButtonMode, false)
     }
 
     func testControlCommandSetConfigSerialization() throws {
@@ -70,6 +71,9 @@ final class StickS3MicTests: XCTestCase {
         cfg.interactionMode = .holdToTalk
         cfg.triggerMode = .doubleTap
         cfg.primaryShortcut = "cmd+shift+space"
+        cfg.singleButtonMode = true
+        cfg.primaryDoubleClickMs = 260
+        cfg.primaryLongPressMs = 600
         cfg.screenOff = true
         cfg.idleSleepSeconds = 1800
 
@@ -82,6 +86,9 @@ final class StickS3MicTests: XCTestCase {
         XCTAssertEqual(json["primary_key"] as? Int, 0x2C)
         XCTAssertEqual(json["sec_single_key"] as? Int, 0x28)
         XCTAssertEqual(json["sec_double_key"] as? Int, 0x29)
+        XCTAssertEqual(json["single_btn"] as? Bool, true)
+        XCTAssertEqual(json["primary_double_ms"] as? Int, 260)
+        XCTAssertEqual(json["primary_long_ms"] as? Int, 600)
         XCTAssertEqual(json["screen_off"] as? Bool, true)
         XCTAssertEqual(json["idle_sleep_s"] as? Int, 1800)
     }
@@ -94,6 +101,9 @@ final class StickS3MicTests: XCTestCase {
         cfg.stopDelayMs = 240
         cfg.autoEnter = false
         cfg.autoEnterDelayTiers = "4:800,12:1500,*:2500"
+        cfg.singleButtonMode = true
+        cfg.primaryDoubleClickMs = 0 // 0 disables double-click for instant 0ms start
+        cfg.primaryLongPressMs = 200 // should clamp to 300
         cfg.screenOff = true
         cfg.idleSleepSeconds = 10 // should clamp to 30
 
@@ -104,6 +114,9 @@ final class StickS3MicTests: XCTestCase {
         XCTAssertEqual(parsed.stopDelayMs, 240)
         XCTAssertEqual(parsed.autoEnter, false)
         XCTAssertEqual(parsed.autoEnterDelayTiers, "4:800,12:1500,*:2500")
+        XCTAssertEqual(parsed.singleButtonMode, true)
+        XCTAssertEqual(parsed.primaryDoubleClickMs, 0)
+        XCTAssertEqual(parsed.primaryLongPressMs, 300)
         XCTAssertEqual(parsed.screenOff, true)
         XCTAssertEqual(parsed.idleSleepSeconds, 30)
 

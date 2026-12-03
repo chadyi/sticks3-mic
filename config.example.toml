@@ -30,6 +30,12 @@ auto_enter = true
 auto_enter_delay_ms = 1500
 # Duration-tiered auto-enter delays: "<seconds>:<delay_ms>,...,*:<fallback_ms>"
 auto_enter_delay_tiers = "5:1000,15:1800,*:3000"
+# Map all daily actions (talk/stop/enter/cancel) to the front button so you don't need the side button
+single_button_mode = true
+# Front button idle double-click window (ms); set 0 for instant 0ms start (disables double-click)
+primary_double_click_ms = 240
+# Front button long-press threshold (ms) for cancel/Escape
+primary_long_press_ms = 550
 
 [power]
 # Power off the StickS3 ST7789 LCD panel and backlight while connected

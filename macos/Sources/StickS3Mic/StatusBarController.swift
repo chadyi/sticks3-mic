@@ -16,6 +16,7 @@ final class StatusBarController: NSObject {
     private let audioItem = NSMenuItem(title: "Audio: Checking...", action: nil, keyEquivalent: "")
     private let screenOffItem = NSMenuItem(title: "Keep Screen Off", action: #selector(toggleScreenOff), keyEquivalent: "")
     private let autoEnterItem = NSMenuItem(title: "Auto Enter", action: #selector(toggleAutoEnter), keyEquivalent: "")
+    private let singleButtonItem = NSMenuItem(title: "Front-Button Full Control", action: #selector(toggleSingleButtonMode), keyEquivalent: "")
     private let clickModeItem = NSMenuItem(title: "Click to Talk", action: #selector(selectClickToTalk), keyEquivalent: "")
     private let holdModeItem = NSMenuItem(title: "Hold to Talk", action: #selector(selectHoldToTalk), keyEquivalent: "")
 
@@ -58,6 +59,7 @@ final class StatusBarController: NSObject {
 
         screenOffItem.target = self
         autoEnterItem.target = self
+        singleButtonItem.target = self
         clickModeItem.target = self
         holdModeItem.target = self
 
@@ -84,6 +86,7 @@ final class StatusBarController: NSObject {
         menu.addItem(.separator())
         menu.addItem(screenOffItem)
         menu.addItem(autoEnterItem)
+        menu.addItem(singleButtonItem)
         menu.addItem(modeParent)
         menu.addItem(.separator())
         menu.addItem(openConfig)
@@ -127,6 +130,7 @@ final class StatusBarController: NSObject {
 
         screenOffItem.state = config.screenOff ? .on : .off
         autoEnterItem.state = config.autoEnter ? .on : .off
+        singleButtonItem.state = config.singleButtonMode ? .on : .off
         clickModeItem.state = config.interactionMode == .clickToTalk ? .on : .off
         holdModeItem.state = config.interactionMode == .holdToTalk ? .on : .off
     }
@@ -171,6 +175,11 @@ final class StatusBarController: NSObject {
 
     @objc private func toggleAutoEnter() {
         config.autoEnter.toggle()
+        persistAndSyncConfig()
+    }
+
+    @objc private func toggleSingleButtonMode() {
+        config.singleButtonMode.toggle()
         persistAndSyncConfig()
     }
 
