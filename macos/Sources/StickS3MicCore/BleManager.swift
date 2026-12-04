@@ -27,7 +27,7 @@ public struct BridgeSnapshot: Equatable, Sendable {
 /// in addition to fallback scanning.
 public final class BleManager: NSObject {
     private static let log = Logger(subsystem: "app.sticks3mic.mac", category: "ble")
-    private static let pollIntervalSeconds: TimeInterval = 2.0
+    private static let pollIntervalSeconds: TimeInterval = 0.5
 
     private let queue = DispatchQueue(label: "app.sticks3mic.ble", qos: .userInteractive)
     private let audioRouter: VirtualAudioRouting
@@ -118,7 +118,7 @@ public final class BleManager: NSObject {
         timer.schedule(
             deadline: .now() + Self.pollIntervalSeconds,
             repeating: Self.pollIntervalSeconds,
-            leeway: .milliseconds(300)
+            leeway: .milliseconds(100)
         )
         timer.setEventHandler { [weak self] in
             guard let self, self.central.state == .poweredOn else { return }

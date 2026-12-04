@@ -336,7 +336,8 @@ public enum CoreAudioDeviceDiscovery {
 /// (such as BlackHole 2ch) without changing the system's default output speaker.
 public final class VirtualAudioOutput: VirtualAudioRouting {
     private static let log = Logger(subsystem: "app.sticks3mic.mac", category: "virtual-audio")
-    private static let idleStopDelaySeconds: TimeInterval = 10.0
+    private static let idlePauseDelaySeconds: TimeInterval = 30.0
+    private static let jitterPrebufferFrames = RawOpusPCMDecoder.framesPerPacket * 2 // 120 ms
 
     private let queue = DispatchQueue(label: "app.sticks3mic.virtual-audio", qos: .userInteractive)
     private let ringBuffer = AudioRingBuffer()
@@ -346,7 +347,7 @@ public final class VirtualAudioOutput: VirtualAudioRouting {
     private var targetDeviceName = ""
     private var gain: Float = 1.0
     private var configChangeObserver: NSObjectProtocol?
-    private var idleStopWorkItem: DispatchWorkItem?
+    private var idlePauseWorkItem: DispatchWorkItem?
     private var lastMissingDeviceLogTime: TimeInterval = 0
 
     private var utterancePackets = 0
@@ -358,7 +359,7 @@ public final class VirtualAudioOutput: VirtualAudioRouting {
     public init() {}
 
     deinit {
-        idleStopWorkItem?.cancel()
+        idlePauseWorkItem?.cancel()
         if let observer = configChangeObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -378,26 +379,29 @@ public final class VirtualAudioOutput: VirtualAudioRouting {
             self.targetDeviceName = normalizedName
             self.gain = clampedGain
             if normalizedName.isEmpty || nameChanged {
-                self.stopEngineLocked()
+                self.teardownEngineLocked()
             }
             if !normalizedName.isEmpty {
                 self.logDeviceAvailabilityLocked()
+                self.ensureEngineBoundLocked()
             }
         }
     }
 
     public func prepare() {
         queue.async { [weak self] in
-            self?.logDeviceAvailabilityLocked()
+            guard let self else { return }
+            self.logDeviceAvailabilityLocked()
+            self.ensureEngineBoundLocked()
         }
     }
 
     public func beginUtterance() {
         queue.async { [weak self] in
             guard let self else { return }
-            self.cancelIdleStopLocked()
+            self.cancelIdlePauseLocked()
             self.resetUtteranceStatsLocked()
-            self.ringBuffer.beginUtterance(prebufferFrames: RawOpusPCMDecoder.framesPerPacket)
+            self.ringBuffer.beginUtterance(prebufferFrames: Self.jitterPrebufferFrames)
             self.ensureEngineRunningLocked()
             self.decoder?.reset()
         }
@@ -407,7 +411,7 @@ public final class VirtualAudioOutput: VirtualAudioRouting {
         guard !payload.isEmpty else { return }
         queue.async { [weak self] in
             guard let self, !self.targetDeviceName.isEmpty else { return }
-            self.cancelIdleStopLocked()
+            self.cancelIdlePauseLocked()
             if self.engine?.isRunning != true {
                 self.ensureEngineRunningLocked()
             }
@@ -432,7 +436,7 @@ public final class VirtualAudioOutput: VirtualAudioRouting {
             guard let self else { return }
             self.ringBuffer.markDraining()
             self.logUtteranceStatsLocked()
-            self.scheduleIdleStopLocked()
+            self.scheduleIdlePauseLocked()
         }
     }
 
@@ -442,7 +446,7 @@ public final class VirtualAudioOutput: VirtualAudioRouting {
             guard let self else { return }
             self.resetUtteranceStatsLocked()
             self.decoder?.reset()
-            self.scheduleIdleStopLocked(after: 2.0)
+            self.scheduleIdlePauseLocked(after: 2.0)
         }
     }
 
@@ -451,7 +455,7 @@ public final class VirtualAudioOutput: VirtualAudioRouting {
         queue.async { [weak self] in
             guard let self else { return }
             self.resetUtteranceStatsLocked()
-            self.stopEngineLocked()
+            self.teardownEngineLocked()
         }
     }
 
@@ -513,40 +517,46 @@ public final class VirtualAudioOutput: VirtualAudioRouting {
         }
     }
 
-    private func scheduleIdleStopLocked(after delay: TimeInterval = idleStopDelaySeconds) {
-        idleStopWorkItem?.cancel()
+    private func scheduleIdlePauseLocked(after delay: TimeInterval = idlePauseDelaySeconds) {
+        idlePauseWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.idleStopWorkItem = nil
-            self.stopEngineLocked()
-            Self.log.info("Virtual audio engine stopped after idle timeout")
+            self.idlePauseWorkItem = nil
+            if let engine = self.engine, engine.isRunning {
+                engine.pause()
+                Self.log.info("Virtual audio engine paused after idle timeout (device binding retained)")
+            }
         }
-        idleStopWorkItem = workItem
+        idlePauseWorkItem = workItem
         queue.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
-    private func cancelIdleStopLocked() {
-        idleStopWorkItem?.cancel()
-        idleStopWorkItem = nil
+    private func cancelIdlePauseLocked() {
+        idlePauseWorkItem?.cancel()
+        idlePauseWorkItem = nil
     }
 
-    private func ensureEngineRunningLocked() {
-        guard !targetDeviceName.isEmpty else { return }
+    /// Creates and binds an AVAudioEngine to the target virtual device once so subsequent utterances
+    /// resume via `engine.start()` without re-selecting the AUHAL device (which would interrupt
+    /// external IMEs like WeType currently recording from BlackHole 2ch).
+    @discardableResult
+    private func ensureEngineBoundLocked() -> Bool {
+        guard !targetDeviceName.isEmpty else { return false }
         guard let device = CoreAudioDeviceDiscovery.findOutputDevice(matching: targetDeviceName) else {
             logDeviceAvailabilityLocked()
-            return
+            return false
         }
 
-        if let engine, engine.isRunning, activeDeviceID == device.id {
-            return
+        if engine != nil, activeDeviceID == device.id {
+            return true
         }
 
-        stopEngineLocked()
+        teardownEngineLocked()
 
         let engine = AVAudioEngine()
         guard let outputUnit = engine.outputNode.audioUnit else {
             Self.log.error("Virtual audio: output audio unit unavailable")
-            return
+            return false
         }
 
         var deviceID = device.id
@@ -560,7 +570,7 @@ public final class VirtualAudioOutput: VirtualAudioRouting {
         )
         guard status == noErr else {
             Self.log.error("Virtual audio: failed to bind '\(device.name, privacy: .public)' (OSStatus=\(status, privacy: .public))")
-            return
+            return false
         }
 
         guard let sourceFormat = AVAudioFormat(
@@ -568,7 +578,7 @@ public final class VirtualAudioOutput: VirtualAudioRouting {
             channels: 2
         ) else {
             Self.log.error("Virtual audio: failed to create source audio format")
-            return
+            return false
         }
 
         let buffer = ringBuffer
@@ -600,32 +610,47 @@ public final class VirtualAudioOutput: VirtualAudioRouting {
         engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
         engine.prepare()
 
-        do {
-            try engine.start()
-            self.engine = engine
-            self.activeDeviceID = device.id
-            self.configChangeObserver = NotificationCenter.default.addObserver(
-                forName: .AVAudioEngineConfigurationChange,
-                object: engine,
-                queue: nil
-            ) { [weak self] _ in
-                self?.queue.async { [weak self] in
-                    guard let self, self.engine != nil else { return }
-                    Self.log.notice("Audio configuration changed; restarting engine")
-                    self.stopEngineLocked()
+        self.engine = engine
+        self.activeDeviceID = device.id
+        self.configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.queue.async { [weak self] in
+                guard let self, self.engine != nil else { return }
+                let wasRunning = self.engine?.isRunning == true
+                Self.log.notice("Audio configuration changed; rebinding engine")
+                self.teardownEngineLocked()
+                if wasRunning {
                     self.ensureEngineRunningLocked()
+                } else {
+                    self.ensureEngineBoundLocked()
                 }
             }
-            Self.log.notice(
-                "Virtual audio engine started on '\(device.name, privacy: .public)' (id=\(device.id, privacy: .public), ch=\(device.outputChannels, privacy: .public))"
-            )
+        }
+        Self.log.info(
+            "Virtual audio engine pre-bound to '\(device.name, privacy: .public)' (id=\(device.id, privacy: .public), ch=\(device.outputChannels, privacy: .public))"
+        )
+        return true
+    }
+
+    private func ensureEngineRunningLocked() {
+        guard ensureEngineBoundLocked(), let engine else { return }
+        if engine.isRunning {
+            return
+        }
+        do {
+            try engine.start()
+            Self.log.notice("Virtual audio engine started on '\(self.targetDeviceName, privacy: .public)'")
         } catch {
-            Self.log.error("Failed to start audio engine on '\(device.name, privacy: .public)': \(error.localizedDescription, privacy: .public)")
+            Self.log.error("Failed to start audio engine on '\(self.targetDeviceName, privacy: .public)': \(error.localizedDescription, privacy: .public)")
+            teardownEngineLocked()
         }
     }
 
-    private func stopEngineLocked() {
-        cancelIdleStopLocked()
+    private func teardownEngineLocked() {
+        cancelIdlePauseLocked()
         if let observer = configChangeObserver {
             NotificationCenter.default.removeObserver(observer)
             configChangeObserver = nil

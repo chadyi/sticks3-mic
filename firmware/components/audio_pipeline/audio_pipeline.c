@@ -20,8 +20,8 @@ static const char *TAG = "audio_pipeline";
 #define AUDIO_CHANNELS 1
 #define AUDIO_FRAME_MS 60
 #define AUDIO_FRAME_SAMPLES ((AUDIO_SAMPLE_RATE * AUDIO_FRAME_MS) / 1000)
-#define AUDIO_WARMUP_FRAMES 2
-#define AUDIO_FADE_IN_SAMPLES ((AUDIO_SAMPLE_RATE * 10) / 1000)
+#define AUDIO_WARMUP_FRAMES 3
+#define AUDIO_FADE_IN_SAMPLES ((AUDIO_SAMPLE_RATE * 15) / 1000)
 #define OPUS_BITRATE 20000
 #define OPUS_MAX_PACKET_SIZE 220
 #define OPUS_COMPLEXITY CONFIG_VOICE_STICK_OPUS_COMPLEXITY
@@ -101,6 +101,23 @@ static void enqueue_packet(const audio_packet_t *pkt, uint32_t *dropped)
     }
 }
 
+static void apply_dc_block(int16_t *samples, size_t count, int32_t *x_prev, int32_t *y_prev)
+{
+    int32_t xp = *x_prev;
+    int32_t yp = *y_prev;
+    for (size_t i = 0; i < count; ++i) {
+        const int32_t x = samples[i];
+        int32_t y = x - xp + ((yp * 255) >> 8);
+        xp = x;
+        yp = y;
+        if (y > 32767) y = 32767;
+        else if (y < -32768) y = -32768;
+        samples[i] = (int16_t)y;
+    }
+    *x_prev = xp;
+    *y_prev = yp;
+}
+
 static void audio_task(void *arg)
 {
     (void)arg;
@@ -108,10 +125,14 @@ static void audio_task(void *arg)
     uint8_t opus_buf[OPUS_MAX_PACKET_SIZE];
     uint32_t enqueued = 0;
     uint32_t dropped = 0;
+    int32_t dc_x_prev = 0;
+    int32_t dc_y_prev = 0;
 
-    /* Discard initial ES8311 ADC power-on DC transient frames to avoid a 0 dBFS pop. */
+    /* Discard initial ES8311 ADC power-on DC transient while priming the DC blocker. */
     for (int w = 0; w < AUDIO_WARMUP_FRAMES && atomic_load(&s_running); ++w) {
-        (void)audio_input_read(mono, AUDIO_FRAME_SAMPLES);
+        if (audio_input_read(mono, AUDIO_FRAME_SAMPLES) == ESP_OK) {
+            apply_dc_block(mono, AUDIO_FRAME_SAMPLES, &dc_x_prev, &dc_y_prev);
+        }
     }
 
     while (atomic_load(&s_running)) {
@@ -123,6 +144,7 @@ static void audio_task(void *arg)
         if (!atomic_load(&s_running)) {
             break;
         }
+        apply_dc_block(mono, AUDIO_FRAME_SAMPLES, &dc_x_prev, &dc_y_prev);
         if (enqueued == 0) {
             const size_t ramp = AUDIO_FADE_IN_SAMPLES < AUDIO_FRAME_SAMPLES
                 ? AUDIO_FADE_IN_SAMPLES : AUDIO_FRAME_SAMPLES;

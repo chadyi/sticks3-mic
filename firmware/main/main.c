@@ -39,7 +39,7 @@ static const char *TAG = "sticks3_mic";
 #define HOLD_TALK_START_MS 220
 #define HID_TAP_HOLD_MS 50
 #define HID_DOUBLE_TAP_GAP_MS 75
-#define AUDIO_DRAIN_TAIL_MS 140
+#define AUDIO_DRAIN_TAIL_MS 200
 #define BLE_SLOW_DELAY_US (15 * 1000000ULL)
 #define MAX_AUTO_ENTER_TIERS 8
 #define NVS_CFG_NAMESPACE "stick_cfg"

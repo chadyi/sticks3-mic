@@ -979,7 +979,7 @@ esp_err_t ble_hid_mic_request_slow_interval(void)
     struct ble_l2cap_sig_update_params params = {
         .itvl_min = 12,
         .itvl_max = 24,
-        .slave_latency = 30,
+        .slave_latency = 15,
         .timeout_multiplier = 600,
     };
     return request_interval(ITVL_SLOW, &params);
