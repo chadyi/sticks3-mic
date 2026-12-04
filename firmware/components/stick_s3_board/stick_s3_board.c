@@ -38,6 +38,7 @@ static i2c_master_dev_handle_t s_pmic_dev;
 #define M5PM1_PWR_CFG_LED_CTRL BIT(4)
 #define M5PM1_HOLD_CFG_LDO_HOLD BIT(5)
 #define M5PM1_GPIO2_L3B_POWER_EN BIT(2)
+#define M5PM1_GPIO3_SPK_PA_EN BIT(3)
 #define M5PM1_GPIO_FUNC_MASK(pin) (0x03 << ((pin) * 2))
 #define M5PM1_GPIO_FUNC_GPIO(pin) (0x00 << ((pin) * 2))
 #define M5PM1_GPIO_FUNC_IRQ(pin)  (0x01 << ((pin) * 2))
@@ -160,18 +161,31 @@ static void init_pmic(uint8_t device_id)
     }
 
     const uint8_t new_pwr_cfg = (pwr_cfg | M5PM1_PWR_CFG_LDO_EN) & ~M5PM1_PWR_CFG_LED_CTRL;
-    const uint8_t new_hold_cfg = hold_cfg | M5PM1_HOLD_CFG_LDO_HOLD;
+    const uint8_t new_hold_cfg = (hold_cfg | M5PM1_HOLD_CFG_LDO_HOLD) & ~M5PM1_GPIO3_SPK_PA_EN;
 
     ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_write_reg(M5PM1_REG_PWR_CFG, new_pwr_cfg));
     ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_write_reg(M5PM1_REG_HOLD_CFG, new_hold_cfg));
+    /* Keep L3B rail (GPIO2) powered on for codec/peripherals. */
     ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_FUNC0,
-                                                  M5PM1_GPIO2_L3B_POWER_EN, 0));
+                                                  M5PM1_GPIO_FUNC_MASK(2),
+                                                  M5PM1_GPIO_FUNC_GPIO(2)));
     ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_MODE,
                                                   0, M5PM1_GPIO2_L3B_POWER_EN));
     ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_DRV,
                                                   M5PM1_GPIO2_L3B_POWER_EN, 0));
     ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_OUT,
                                                   0, M5PM1_GPIO2_L3B_POWER_EN));
+    /* Explicitly shut down the AW8737 speaker amplifier (M5PM1 PYG3 / GPIO3 = LOW)
+     * so leftover state from factory UiFlow doesn't cause speaker hum/buzz or extra drain. */
+    ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_FUNC0,
+                                                  M5PM1_GPIO_FUNC_MASK(3),
+                                                  M5PM1_GPIO_FUNC_GPIO(3)));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_MODE,
+                                                  0, M5PM1_GPIO3_SPK_PA_EN));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_DRV,
+                                                  M5PM1_GPIO3_SPK_PA_EN, 0));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_OUT,
+                                                  M5PM1_GPIO3_SPK_PA_EN, 0));
     ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_write_reg(M5PM1_REG_I2C_CFG, 0x00));
     ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_FUNC0, BIT(0), 0));
     ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_MODE, BIT(0), 0));
@@ -340,10 +354,9 @@ void stick_s3_board_prepare_deep_sleep(void)
         return;
     }
 
-    ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_OUT,
-                                                  M5PM1_GPIO2_L3B_POWER_EN, 0));
-    ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_DRV,
-                                                  M5PM1_GPIO2_L3B_POWER_EN, 0));
+    const uint8_t mask = M5PM1_GPIO2_L3B_POWER_EN | M5PM1_GPIO3_SPK_PA_EN;
+    ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_OUT, mask, 0));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(pmic_update_reg(M5PM1_REG_GPIO_DRV, mask, 0));
 }
 
 bool stick_s3_side_button_pressed(void)
