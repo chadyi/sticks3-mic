@@ -954,12 +954,23 @@ static esp_err_t request_interval(itvl_target_t target, struct ble_l2cap_sig_upd
 
 esp_err_t ble_hid_mic_request_fast_interval(void)
 {
+    struct ble_gap_conn_desc desc;
+    if (atomic_load(&s_connected) && s_conn_handle != BLE_HS_CONN_HANDLE_NONE &&
+        ble_gap_conn_find(s_conn_handle, &desc) == 0 &&
+        desc.conn_itvl <= 24 && desc.conn_latency == 0) {
+        s_itvl_target = ITVL_FAST;
+        return ESP_OK;
+    }
     struct ble_l2cap_sig_update_params params = {
         .itvl_min = 12,
         .itvl_max = 24,
         .slave_latency = 0,
         .timeout_multiplier = 400,
     };
+    /* Force re-negotiation if the host hasn't applied fast params yet. */
+    if (s_itvl_target == ITVL_FAST) {
+        s_itvl_target = ITVL_NONE;
+    }
     return request_interval(ITVL_FAST, &params);
 }
 

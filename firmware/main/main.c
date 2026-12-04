@@ -37,8 +37,10 @@ static const char *TAG = "sticks3_mic";
 #define DISPLAY_WAKE_FLUSH_MS 25
 #define PAIR_HOLD_MS 3000
 #define HOLD_TALK_START_MS 220
-#define HID_TAP_HOLD_MS 25
-#define HID_DOUBLE_TAP_GAP_MS 70
+#define HID_TAP_HOLD_MS 50
+#define HID_DOUBLE_TAP_GAP_MS 75
+#define AUDIO_DRAIN_TAIL_MS 140
+#define BLE_SLOW_DELAY_US (15 * 1000000ULL)
 #define MAX_AUTO_ENTER_TIERS 8
 #define NVS_CFG_NAMESPACE "stick_cfg"
 #define NVS_CFG_KEY "v2"
@@ -89,6 +91,7 @@ typedef enum {
     EVT_PRIMARY_HOLD_FIRED,
     EVT_STOP_DELAY_FIRED,
     EVT_AUTO_ENTER_FIRED,
+    EVT_BLE_SLOW_INTERVAL,
     EVT_SEC_SINGLE_FIRED,
     EVT_PAIR_HOLD_FIRED,
     EVT_BLE_CONNECTED,
@@ -119,6 +122,7 @@ static esp_timer_handle_t s_primary_click_timer;
 static esp_timer_handle_t s_primary_hold_timer;
 static esp_timer_handle_t s_stop_delay_timer;
 static esp_timer_handle_t s_auto_enter_timer;
+static esp_timer_handle_t s_ble_slow_timer;
 static esp_timer_handle_t s_sec_click_timer;
 static esp_timer_handle_t s_pair_hold_timer;
 static esp_timer_handle_t s_inactivity_timer;
@@ -484,6 +488,15 @@ static void cancel_auto_enter(void)
     }
 }
 
+static void schedule_ble_slow_interval(void)
+{
+    if (!s_ble_slow_timer) return;
+    (void)esp_timer_stop(s_ble_slow_timer);
+    if (ble_hid_mic_is_connected() && !s_recording) {
+        (void)esp_timer_start_once(s_ble_slow_timer, BLE_SLOW_DELAY_US);
+    }
+}
+
 static void start_recording(void)
 {
     if (s_recording || !ble_hid_mic_is_connected()) {
@@ -491,6 +504,7 @@ static void start_recording(void)
     }
     cancel_auto_enter();
     (void)esp_timer_stop(s_stop_delay_timer);
+    (void)esp_timer_stop(s_ble_slow_timer);
 
     set_cpu_lock(true);
     (void)ble_hid_mic_request_fast_interval();
@@ -515,8 +529,14 @@ static void finish_stop_recording(void)
         return;
     }
     (void)esp_timer_stop(s_stop_delay_timer);
+
+    /* Wait for all queued trailing Opus frames to finish BLE transmission, then let
+     * macOS CoreAudio + 60 ms prebuffer finish playing them into BlackHole 2ch before
+     * sending the external IME stop shortcut so final syllables are never clipped. */
+    (void)audio_pipeline_stop(true);
+    vTaskDelay(pdMS_TO_TICKS(AUDIO_DRAIN_TAIL_MS));
+
     send_primary_trigger_stop();
-    (void)audio_pipeline_stop(false);
     set_cpu_lock(false);
 
     const bool allow_auto_enter = s_stop_allow_auto_enter;
@@ -526,7 +546,7 @@ static void finish_stop_recording(void)
     publish_status();
     restart_inactivity_timer();
     restart_deep_sleep_timer();
-    (void)ble_hid_mic_request_slow_interval();
+    schedule_ble_slow_interval();
 
     if (allow_auto_enter && s_cfg.auto_enter &&
         (s_cfg.sec_single_mod != 0 || s_cfg.sec_single_key != 0)) {
@@ -578,7 +598,7 @@ static void abort_recording(void)
     publish_status();
     restart_inactivity_timer();
     restart_deep_sleep_timer();
-    (void)ble_hid_mic_request_slow_interval();
+    schedule_ble_slow_interval();
 }
 
 static void handle_control_json(const char *json)
@@ -962,6 +982,12 @@ static void app_event_task(void *arg)
             }
             break;
 
+        case EVT_BLE_SLOW_INTERVAL:
+            if (ble_hid_mic_is_connected() && !s_recording) {
+                (void)ble_hid_mic_request_slow_interval();
+            }
+            break;
+
         case EVT_BLE_CONNECTED:
             s_preserve_off_on_disconnect = true;
             s_pairing_open = false;
@@ -969,10 +995,11 @@ static void app_event_task(void *arg)
             render_ui_state();
             note_activity();
             publish_status();
-            (void)ble_hid_mic_request_slow_interval();
+            schedule_ble_slow_interval();
             break;
 
         case EVT_BLE_DISCONNECTED:
+            (void)esp_timer_stop(s_ble_slow_timer);
             reset_primary_gesture_state();
             abort_recording();
             s_sec_click_pending = false;
@@ -1095,6 +1122,7 @@ void app_main(void)
     ESP_ERROR_CHECK(make_timer("pri_hold", EVT_PRIMARY_HOLD_FIRED, &s_primary_hold_timer));
     ESP_ERROR_CHECK(make_timer("stop_delay", EVT_STOP_DELAY_FIRED, &s_stop_delay_timer));
     ESP_ERROR_CHECK(make_timer("auto_enter", EVT_AUTO_ENTER_FIRED, &s_auto_enter_timer));
+    ESP_ERROR_CHECK(make_timer("ble_slow", EVT_BLE_SLOW_INTERVAL, &s_ble_slow_timer));
     ESP_ERROR_CHECK(make_timer("sec_single", EVT_SEC_SINGLE_FIRED, &s_sec_click_timer));
     ESP_ERROR_CHECK(make_timer("pair_hold", EVT_PAIR_HOLD_FIRED, &s_pair_hold_timer));
     ESP_ERROR_CHECK(make_timer("inactivity", EVT_INACTIVITY_DIM, &s_inactivity_timer));

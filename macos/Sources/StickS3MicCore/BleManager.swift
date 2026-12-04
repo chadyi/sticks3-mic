@@ -371,6 +371,9 @@ extension BleManager: CBPeripheralDelegate {
             handleAudioNotificationLocked(data)
         case BleProtocol.statusTxUUID:
             if let status = DeviceStatus.parse(jsonData: data) {
+                if status != snapshot.deviceStatus {
+                    Self.log.info("Device status: bat=\(status.battery, privacy: .public)% hid=\(status.hidReady, privacy: .public) off=\(status.screenOff, privacy: .public) auto=\(status.autoEnter, privacy: .public) sbtn=\(status.singleButtonMode, privacy: .public) mode=\(status.mode.rawValue, privacy: .public)")
+                }
                 updateSnapshotLocked { $0.deviceStatus = status }
             }
         default:

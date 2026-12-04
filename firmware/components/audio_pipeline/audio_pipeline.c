@@ -20,6 +20,8 @@ static const char *TAG = "audio_pipeline";
 #define AUDIO_CHANNELS 1
 #define AUDIO_FRAME_MS 60
 #define AUDIO_FRAME_SAMPLES ((AUDIO_SAMPLE_RATE * AUDIO_FRAME_MS) / 1000)
+#define AUDIO_WARMUP_FRAMES 2
+#define AUDIO_FADE_IN_SAMPLES ((AUDIO_SAMPLE_RATE * 10) / 1000)
 #define OPUS_BITRATE 20000
 #define OPUS_MAX_PACKET_SIZE 220
 #define OPUS_COMPLEXITY CONFIG_VOICE_STICK_OPUS_COMPLEXITY
@@ -107,6 +109,11 @@ static void audio_task(void *arg)
     uint32_t enqueued = 0;
     uint32_t dropped = 0;
 
+    /* Discard initial ES8311 ADC power-on DC transient frames to avoid a 0 dBFS pop. */
+    for (int w = 0; w < AUDIO_WARMUP_FRAMES && atomic_load(&s_running); ++w) {
+        (void)audio_input_read(mono, AUDIO_FRAME_SAMPLES);
+    }
+
     while (atomic_load(&s_running)) {
         esp_err_t err = audio_input_read(mono, AUDIO_FRAME_SAMPLES);
         if (err != ESP_OK) {
@@ -115,6 +122,13 @@ static void audio_task(void *arg)
         }
         if (!atomic_load(&s_running)) {
             break;
+        }
+        if (enqueued == 0) {
+            const size_t ramp = AUDIO_FADE_IN_SAMPLES < AUDIO_FRAME_SAMPLES
+                ? AUDIO_FADE_IN_SAMPLES : AUDIO_FRAME_SAMPLES;
+            for (size_t i = 0; i < ramp; ++i) {
+                mono[i] = (int16_t)(((int32_t)mono[i] * (int32_t)i) / (int32_t)ramp);
+            }
         }
         opus_int32 encoded = opus_encode(s_opus_encoder, mono, AUDIO_FRAME_SAMPLES,
                                          opus_buf, sizeof(opus_buf));
