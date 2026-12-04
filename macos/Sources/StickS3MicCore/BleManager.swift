@@ -172,8 +172,14 @@ public final class BleManager: NSObject {
             guard let self else { return }
             self.authRetryWorkItem = nil
             guard let p = self.peripheral, p.state == .connected else { return }
-            Self.log.info("Retrying status read & config sync after BLE encryption settled")
+            Self.log.info("Retrying BLE notifications, status read & config sync after encryption settled")
+            if let audioChar = self.audioTxChar, !audioChar.isNotifying {
+                p.setNotifyValue(true, for: audioChar)
+            }
             if let statusChar = self.statusTxChar {
+                if !statusChar.isNotifying {
+                    p.setNotifyValue(true, for: statusChar)
+                }
                 p.readValue(for: statusChar)
             }
             self.sendConfigLocked()
@@ -378,6 +384,22 @@ extension BleManager: CBPeripheralDelegate {
             }
         default:
             break
+        }
+    }
+
+    public func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        if let error {
+            Self.log.warning("Notification subscribe error (\(characteristic.uuid.uuidString, privacy: .public)): \(error.localizedDescription, privacy: .public)")
+            if (error as NSError).code == CBATTError.insufficientAuthentication.rawValue ||
+               (error as NSError).code == CBATTError.insufficientEncryption.rawValue {
+                scheduleAuthRetryLocked()
+            }
+            return
+        }
+        if characteristic.uuid == BleProtocol.audioTxUUID {
+            Self.log.notice("Audio stream notify=\(characteristic.isNotifying, privacy: .public)")
+        } else if characteristic.uuid == BleProtocol.statusTxUUID {
+            Self.log.info("Status stream notify=\(characteristic.isNotifying, privacy: .public)")
         }
     }
 

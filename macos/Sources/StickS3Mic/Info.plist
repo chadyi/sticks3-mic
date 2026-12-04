@@ -24,6 +24,10 @@
     <string>13.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSSupportsAutomaticTermination</key>
+    <false/>
+    <key>NSSupportsSuddenTermination</key>
+    <false/>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>StickS3 Mic uses Bluetooth to stream wireless microphone audio and sync settings with your M5Stack StickS3.</string>
 </dict>
