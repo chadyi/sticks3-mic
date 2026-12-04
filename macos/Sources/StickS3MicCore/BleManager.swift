@@ -27,8 +27,7 @@ public struct BridgeSnapshot: Equatable, Sendable {
 /// in addition to fallback scanning.
 public final class BleManager: NSObject {
     private static let log = Logger(subsystem: "app.sticks3mic.mac", category: "ble")
-    private static let lastPeripheralKey = "StickS3Mic.LastPeripheralUUID"
-    private static let pollIntervalSeconds: TimeInterval = 2.5
+    private static let pollIntervalSeconds: TimeInterval = 2.0
 
     private let queue = DispatchQueue(label: "app.sticks3mic.ble", qos: .userInteractive)
     private let audioRouter: VirtualAudioRouting
@@ -40,6 +39,7 @@ public final class BleManager: NSObject {
     private var controlRxChar: CBCharacteristic?
     private var statusTxChar: CBCharacteristic?
     private var pollTimer: DispatchSourceTimer?
+    private var authRetryWorkItem: DispatchWorkItem?
 
     private var activeSessionID: UInt16?
     private var snapshot = BridgeSnapshot()
@@ -55,6 +55,7 @@ public final class BleManager: NSObject {
 
     deinit {
         pollTimer?.cancel()
+        authRetryWorkItem?.cancel()
     }
 
     public func updateConfig(_ newConfig: AppConfig, pushToDevice: Bool = true) {
@@ -88,10 +89,11 @@ public final class BleManager: NSObject {
             guard let self else { return }
             guard self.central.state == .poweredOn else { return }
             if let existing = self.peripheral, existing.state == .connected {
+                self.sendConfigLocked()
                 self.writeControlLocked(ControlCommand.getStatus())
                 return
             }
-            self.attemptAttachLocked(triggerScan: true)
+            self.attemptAttachLocked()
         }
     }
 
@@ -99,7 +101,8 @@ public final class BleManager: NSObject {
         queue.async { [weak self] in
             guard let self else { return }
             self.stopPollTimerLocked()
-            self.central.stopScan()
+            self.authRetryWorkItem?.cancel()
+            self.authRetryWorkItem = nil
             if let p = self.peripheral {
                 self.central.cancelPeripheralConnection(p)
             }
@@ -120,7 +123,7 @@ public final class BleManager: NSObject {
         timer.setEventHandler { [weak self] in
             guard let self, self.central.state == .poweredOn else { return }
             if self.peripheral == nil {
-                self.attemptAttachLocked(triggerScan: false)
+                self.attemptAttachLocked()
             }
         }
         timer.resume()
@@ -132,37 +135,20 @@ public final class BleManager: NSObject {
         pollTimer = nil
     }
 
-    private func attemptAttachLocked(triggerScan: Bool) {
+    /// Only attach to peripherals already paired & connected by macOS Bluetooth HID (`BTLEServer`).
+    /// Scanning and grabbing an unpaired StickS3 directly would steal its single BLE connection slot
+    /// from System Settings -> Bluetooth and prevent macOS from mounting the BLE HID keyboard.
+    private func attemptAttachLocked() {
         guard central.state == .poweredOn else { return }
         guard peripheral == nil else { return }
 
-        // 1. Primary path for macOS BLE HID devices: retrieve peripherals already connected by OS.
         let connected = central.retrieveConnectedPeripherals(withServices: [BleProtocol.serviceUUID])
         if let matched = connected.first(where: { config.matchesPeripheralName($0.name) }) ?? connected.first {
-            Self.log.notice("Found OS-connected StickS3 peripheral '\(matched.name ?? "StickS3-Mic", privacy: .public)'")
+            Self.log.notice("Found OS-connected StickS3 HID peripheral '\(matched.name ?? "StickS3-Mic", privacy: .public)'")
             attachLocked(matched)
             return
         }
 
-        // 2. Fallback: check last known peripheral UUID (in case service cache isn't warm yet).
-        if let savedIDString = UserDefaults.standard.string(forKey: Self.lastPeripheralKey),
-           let savedUUID = UUID(uuidString: savedIDString) {
-            let known = central.retrievePeripherals(withIdentifiers: [savedUUID])
-            if let matched = known.first(where: { $0.state == .connected && config.matchesPeripheralName($0.name) }) {
-                Self.log.notice("Re-attaching known StickS3 peripheral '\(matched.name ?? "StickS3-Mic", privacy: .public)'")
-                attachLocked(matched)
-                return
-            }
-        }
-
-        // 3. Fallback scan for devices advertising our custom service (e.g., before OS HID grabs link).
-        if triggerScan && !central.isScanning {
-            central.scanForPeripherals(
-                withServices: [BleProtocol.serviceUUID],
-                options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
-            )
-            Self.log.info("Scanning for StickS3-Mic peripherals...")
-        }
         startPollTimerLocked()
         updateSnapshotLocked { state in
             state.connection = .searching
@@ -170,7 +156,6 @@ public final class BleManager: NSObject {
     }
 
     private func attachLocked(_ target: CBPeripheral) {
-        central.stopScan()
         stopPollTimerLocked()
         peripheral = target
         target.delegate = self
@@ -179,6 +164,22 @@ public final class BleManager: NSObject {
             state.connection = .connecting(displayName)
         }
         central.connect(target, options: nil)
+    }
+
+    private func scheduleAuthRetryLocked() {
+        guard authRetryWorkItem == nil else { return }
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.authRetryWorkItem = nil
+            guard let p = self.peripheral, p.state == .connected else { return }
+            Self.log.info("Retrying status read & config sync after BLE encryption settled")
+            if let statusChar = self.statusTxChar {
+                p.readValue(for: statusChar)
+            }
+            self.sendConfigLocked()
+        }
+        authRetryWorkItem = workItem
+        queue.asyncAfter(deadline: .now() + 1.5, execute: workItem)
     }
 
     private func sendConfigLocked() {
@@ -242,12 +243,14 @@ extension BleManager: CBCentralManagerDelegate {
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
         switch central.state {
         case .poweredOn:
-            Self.log.info("Bluetooth powered on")
+            Self.log.info("Bluetooth powered on; waiting for OS-paired StickS3 HID device")
             audioRouter.configure(deviceName: config.virtualAudioDevice, gain: config.audioGain)
-            attemptAttachLocked(triggerScan: true)
+            attemptAttachLocked()
         case .poweredOff:
             Self.log.warning("Bluetooth powered off")
             stopPollTimerLocked()
+            authRetryWorkItem?.cancel()
+            authRetryWorkItem = nil
             peripheral = nil
             audioTxChar = nil
             controlRxChar = nil
@@ -273,22 +276,9 @@ extension BleManager: CBCentralManagerDelegate {
         }
     }
 
-    public func centralManager(
-        _ central: CBCentralManager,
-        didDiscover peripheral: CBPeripheral,
-        advertisementData: [String: Any],
-        rssi RSSI: NSNumber
-    ) {
-        let name = peripheral.name ?? (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
-        guard config.matchesPeripheralName(name) else { return }
-        Self.log.notice("Discovered StickS3 peripheral '\(name ?? "StickS3-Mic", privacy: .public)' RSSI=\(RSSI.intValue, privacy: .public)")
-        attachLocked(peripheral)
-    }
-
     public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         let name = peripheral.name ?? config.deviceNamePrefix
-        UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: Self.lastPeripheralKey)
-        Self.log.notice("Connected to '\(name, privacy: .public)'")
+        Self.log.notice("Attached to OS-paired '\(name, privacy: .public)'")
         updateSnapshotLocked {
             $0.connection = .connected(name)
         }
@@ -296,11 +286,11 @@ extension BleManager: CBCentralManagerDelegate {
     }
 
     public func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-        Self.log.warning("Failed to connect: \(error?.localizedDescription ?? "unknown", privacy: .public)")
+        Self.log.warning("Failed to attach: \(error?.localizedDescription ?? "unknown", privacy: .public)")
         if self.peripheral?.identifier == peripheral.identifier {
             self.peripheral = nil
         }
-        attemptAttachLocked(triggerScan: true)
+        attemptAttachLocked()
     }
 
     public func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
@@ -311,6 +301,8 @@ extension BleManager: CBCentralManagerDelegate {
             self.controlRxChar = nil
             self.statusTxChar = nil
         }
+        authRetryWorkItem?.cancel()
+        authRetryWorkItem = nil
         activeSessionID = nil
         audioRouter.flush()
         updateSnapshotLocked {
@@ -318,7 +310,7 @@ extension BleManager: CBCentralManagerDelegate {
             $0.deviceStatus = nil
             $0.isStreamingAudio = false
         }
-        attemptAttachLocked(triggerScan: true)
+        attemptAttachLocked()
     }
 }
 
@@ -367,6 +359,10 @@ extension BleManager: CBPeripheralDelegate {
     public func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         if let error {
             Self.log.warning("Characteristic update error (\(characteristic.uuid.uuidString, privacy: .public)): \(error.localizedDescription, privacy: .public)")
+            if (error as NSError).code == CBATTError.insufficientAuthentication.rawValue ||
+               (error as NSError).code == CBATTError.insufficientEncryption.rawValue {
+                scheduleAuthRetryLocked()
+            }
             return
         }
         guard let data = characteristic.value else { return }
@@ -385,6 +381,10 @@ extension BleManager: CBPeripheralDelegate {
     public func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
         if let error {
             Self.log.error("Control write failed: \(error.localizedDescription, privacy: .public)")
+            if (error as NSError).code == CBATTError.insufficientAuthentication.rawValue ||
+               (error as NSError).code == CBATTError.insufficientEncryption.rawValue {
+                scheduleAuthRetryLocked()
+            }
         }
     }
 }

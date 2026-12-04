@@ -532,19 +532,11 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
             return 0;
         }
         s_conn_handle = event->connect.conn_handle;
-        atomic_store(&s_connected, true);
-        set_pairing_open(false);
-        ESP_LOGI(TAG, "connected handle=%u", s_conn_handle);
-
+        ESP_LOGI(TAG, "link established handle=%u (awaiting encryption)", s_conn_handle);
+        /* Wait briefly for macOS BTLEServer to initiate SMP pairing/encryption before
+         * nudging it, and defer DLE/MTU/interval updates until ENC_CHANGE to avoid
+         * LL encryption MIC collisions. */
         ble_npl_callout_reset(&s_security_callout, pdMS_TO_TICKS(SECURITY_GRACE_MS));
-        (void)ble_gap_set_data_len(s_conn_handle, BLE_HCI_SUGG_DEF_DATALEN_TX_OCTETS_MAX,
-                                   BLE_HCI_SUGG_DEF_DATALEN_TX_TIME_MAX);
-        if (ble_att_mtu(s_conn_handle) == BLE_ATT_MTU_DFLT) {
-            (void)ble_gattc_exchange_mtu(s_conn_handle, NULL, NULL);
-        }
-        if (s_connection_cb) {
-            s_connection_cb(true);
-        }
         return 0;
 
     case BLE_GAP_EVENT_ENC_CHANGE: {
@@ -554,6 +546,18 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
             desc.sec_state.encrypted) {
             ESP_LOGI(TAG, "link encrypted bonded=%d", desc.sec_state.bonded);
             ble_npl_callout_stop(&s_security_callout);
+            const bool first_ready = !atomic_exchange(&s_connected, true);
+            set_pairing_open(false);
+            if (first_ready) {
+                (void)ble_gap_set_data_len(s_conn_handle, BLE_HCI_SUGG_DEF_DATALEN_TX_OCTETS_MAX,
+                                           BLE_HCI_SUGG_DEF_DATALEN_TX_TIME_MAX);
+                if (ble_att_mtu(s_conn_handle) == BLE_ATT_MTU_DFLT) {
+                    (void)ble_gattc_exchange_mtu(s_conn_handle, NULL, NULL);
+                }
+                if (s_connection_cb) {
+                    s_connection_cb(true);
+                }
+            }
         } else {
             ESP_LOGW(TAG, "encryption change status=%d", event->enc_change.status);
         }
@@ -572,7 +576,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         ESP_LOGI(TAG, "disconnected reason=%d", event->disconnect.reason);
         ble_npl_callout_stop(&s_security_callout);
         s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
-        atomic_store(&s_connected, false);
+        const bool was_connected = atomic_exchange(&s_connected, false);
         atomic_store(&s_hid_subscribed, false);
         atomic_store(&s_boot_hid_subscribed, false);
         atomic_store(&s_battery_subscribed, false);
@@ -582,7 +586,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         s_itvl_target = ITVL_NONE;
         s_itvl_in_flight = false;
         s_itvl_pending = false;
-        if (s_connection_cb) {
+        if (was_connected && s_connection_cb) {
             s_connection_cb(false);
         }
         start_advertising();
